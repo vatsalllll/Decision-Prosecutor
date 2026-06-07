@@ -1,0 +1,211 @@
+{
+  "name": "Decision Prosecutor - Final",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "decision-prosecutor",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "n1",
+      "name": "Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [0, 300],
+      "webhookId": "decision-prosecutor-final"
+    },
+    {
+      "parameters": {
+        "jsCode": "// STEP 1: Validate incoming request\nconst body = $input.first().json.body || $input.first().json;\nconst decision = (body.decision || '').trim();\nconst email = (body.email || '').trim();\n\nif (!decision) throw new Error('Missing: decision field is required');\nif (!email) throw new Error('Missing: email field is required');\n\nreturn [{\n  json: {\n    decision,\n    email,\n    startTime: new Date().toISOString()\n  }\n}];"
+      },
+      "id": "n2",
+      "name": "Step 1: Validate Input",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [240, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// STEP 2: Agent 1 - Extract structured data from the decision\n// IMPORTANT: Replace YOUR_OPENAI_KEY_HERE with your actual OpenAI API key\nconst OPENAI_KEY = 'YOUR_OPENAI_KEY_HERE';\n\nconst d = $input.first().json;\n\nconst res = await fetch('https://api.openai.com/v1/chat/completions', {\n  method: 'POST',\n  headers: {\n    'Content-Type': 'application/json',\n    'Authorization': `Bearer ${OPENAI_KEY}`\n  },\n  body: JSON.stringify({\n    model: 'gpt-3.5-turbo',\n    temperature: 0.3,\n    messages: [{\n      role: 'user',\n      content: `You are a Decision Extractor. Analyze this decision and respond ONLY with a valid JSON object, no markdown, no backticks, no extra text.\n\nReturn this exact structure:\n{\n  \"goal\": \"main objective in one sentence\",\n  \"industry\": \"relevant industry or domain\",\n  \"timeline\": \"estimated timeline\",\n  \"investment\": \"estimated financial or time investment\",\n  \"assumptions\": [\"assumption 1\", \"assumption 2\", \"assumption 3\", \"assumption 4\"],\n  \"decision_type\": \"startup\"\n}\n\ndecision_type must be one of: startup, investment, career, product, education, hiring, other\n\nDecision to analyze: \"${d.decision.replace(/\"/g, \"'\")}\"`\n    }]\n  })\n});\n\nconst data = await res.json();\n\nif (!res.ok) throw new Error('OpenAI API error: ' + JSON.stringify(data));\n\nconst raw = data.choices[0].message.content;\nlet extracted;\ntry {\n  extracted = JSON.parse(raw);\n} catch(e) {\n  const m = raw.match(/\\{[\\s\\S]*?\\}/);\n  try { extracted = JSON.parse(m[0]); } catch(e2) {\n    extracted = { goal: d.decision.substring(0,80), industry: 'General', timeline: '12 months', investment: 'Unknown', assumptions: ['Market exists', 'Execution is feasible'], decision_type: 'other' };\n  }\n}\n\nreturn [{ json: { ...d, extracted } }];"
+      },
+      "id": "n3",
+      "name": "Step 2: Agent 1 - Decision Extractor",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [480, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// STEP 3: Agents 2, 3, 5, 6 run in parallel + Tavily competitor search\n// IMPORTANT: Replace YOUR_OPENAI_KEY_HERE and YOUR_TAVILY_KEY_HERE\nconst OPENAI_KEY = 'YOUR_OPENAI_KEY_HERE';\nconst TAVILY_KEY = 'YOUR_TAVILY_KEY_HERE';\n\nconst d = $input.first().json;\nconst ctx = JSON.stringify(d.extracted);\nconst dec = d.decision.replace(/\"/g, \"'\");\n\n// Helper: call OpenAI\nasync function gpt(systemMsg, userMsg, temp) {\n  const r = await fetch('https://api.openai.com/v1/chat/completions', {\n    method: 'POST',\n    headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${OPENAI_KEY}` },\n    body: JSON.stringify({\n      model: 'gpt-3.5-turbo',\n      temperature: temp,\n      messages: [\n        { role: 'system', content: systemMsg },\n        { role: 'user', content: userMsg }\n      ]\n    })\n  });\n  const data = await r.json();\n  if (!r.ok) throw new Error('OpenAI error: ' + JSON.stringify(data));\n  return data.choices[0].message.content;\n}\n\n// Helper: safely parse JSON from AI response\nfunction parse(raw, fallback) {\n  if (!raw) return fallback;\n  try { return JSON.parse(raw); } catch(e) {}\n  const a = raw.match(/\\[[\\s\\S]*\\]/);\n  if (a) { try { return JSON.parse(a[0]); } catch(e) {} }\n  const o = raw.match(/\\{[\\s\\S]*\\}/);\n  if (o) { try { return JSON.parse(o[0]); } catch(e) {} }\n  return fallback;\n}\n\n// Run all AI agents + competitor search in parallel\nconst [raw2, raw3, raw5, raw6, competitorResult] = await Promise.all([\n\n  // Agent 2: Assumption Hunter\n  gpt(\n    'You are an expert Assumption Hunter. Find hidden unstated assumptions that a decision relies on. Respond ONLY with a raw JSON array of strings. No markdown. No explanation. Example: [\"Assumption one\", \"Assumption two\"]',\n    `Find 6 hidden assumptions for this decision.\\nDecision: \"${dec}\"\\nContext: ${ctx}`,\n    0.5\n  ),\n\n  // Agent 3: Skeptic\n  gpt(\n    'You are a brutal Skeptic VC. Generate the strongest arguments against this decision. Respond ONLY with a raw JSON array. No markdown. Example: [{\"argument\": \"text\", \"severity\": \"high\", \"category\": \"market\"}]\\nSeverity must be: high, medium, or low. Category must be one of: market, execution, competition, regulatory, financial, timing.',\n    `Give 6 arguments against this decision.\\nDecision: \"${dec}\"\\nContext: ${ctx}`,\n    0.7\n  ),\n\n  // Agent 5: Failure Simulator (premortem)\n  gpt(\n    'You are a Failure Simulator. Imagine the decision failed after 18 months. Explain why. Respond ONLY with raw JSON. No markdown. Use this exact structure: {\"failure_story\": \"string\", \"primary_causes\": [\"c1\",\"c2\",\"c3\"], \"first_warning_sign\": \"string\", \"point_of_no_return\": \"string\", \"estimated_failure_probability\": 70}',\n    `Run a premortem on this decision.\\nDecision: \"${dec}\"\\nContext: ${ctx}`,\n    0.8\n  ),\n\n  // Agent 6: Optimist\n  gpt(\n    'You are a supportive Mentor. Give genuine reasons why this decision could succeed. Respond ONLY with raw JSON. No markdown. Use this exact structure: {\"success_factors\": [\"f1\",\"f2\",\"f3\"], \"competitive_advantages\": [\"a1\",\"a2\"], \"best_case_scenario\": \"string\", \"key_success_condition\": \"string\"}',\n    `What are genuine success factors for this decision?\\nDecision: \"${dec}\"\\nContext: ${ctx}`,\n    0.6\n  ),\n\n  // Agent 4: Competitor Search via Tavily\n  fetch('https://api.tavily.com/search', {\n    method: 'POST',\n    headers: { 'Content-Type': 'application/json' },\n    body: JSON.stringify({\n      api_key: TAVILY_KEY,\n      query: `top competitors alternatives \"${d.extracted.goal}\" ${d.extracted.industry}`,\n      search_depth: 'basic',\n      max_results: 5\n    })\n  }).then(r => r.json()).catch(() => ({ results: [] }))\n\n]);\n\n// Parse results\nconst hiddenAssumptions = parse(raw2, ['Market exists and is large enough', 'Execution team is capable', 'Funding will be available', 'Customers will pay']);\nconst skepticArgs = parse(raw3, [{ argument: 'Market may be too small', severity: 'high', category: 'market' }]);\nconst failureSim = parse(raw5, { failure_story: 'The project failed due to poor market fit.', primary_causes: ['No customers', 'Cash ran out'], first_warning_sign: 'Slow early growth', point_of_no_return: 'Ran out of runway', estimated_failure_probability: 60 });\nconst optimist = parse(raw6, { success_factors: ['Strong founder motivation', 'Clear problem'], competitive_advantages: ['Early mover'], best_case_scenario: 'Captures niche market', key_success_condition: 'Finding paying customers fast' });\nconst competitors = ((competitorResult.results) || []).slice(0, 5).map(r => ({ title: r.title || '', url: r.url || '', snippet: (r.content || '').substring(0, 180) }));\n\n// ============================================\n// DETERMINISTIC RISK SCORING (not AI)\n// ============================================\nconst highCount = Array.isArray(skepticArgs) ? skepticArgs.filter(a => (a.severity||'') === 'high').length : 0;\nconst assumCount = Array.isArray(hiddenAssumptions) ? hiddenAssumptions.length : 4;\nconst compCount  = competitors.length;\n\n// Score each dimension out of 10\nconst competitionScore = compCount >= 4 ? 9 : compCount >= 2 ? 6 : 3;\nconst marketRisk = { startup:8, investment:7, product:6, career:4, education:3, hiring:5, other:5 };\nconst marketScore    = marketRisk[d.extracted.decision_type] || 5;\nconst executionScore = Math.min(10, highCount * 2 + 2);\nconst assumptionScore = Math.min(10, assumCount);\nconst totalRisk = competitionScore + marketScore + executionScore + assumptionScore;\nconst failureProb = failureSim.estimated_failure_probability || 60;\n\nlet riskLevel, verdict, emoji;\nif (totalRisk <= 14)      { riskLevel='LOW';    verdict='PROCEED WITH CAUTION';                    emoji='🟢'; }\nelse if (totalRisk <= 26) { riskLevel='MEDIUM'; verdict='REVISE BEFORE PROCEEDING';               emoji='🟡'; }\nelse                      { riskLevel='HIGH';   verdict='DO NOT PROCEED WITHOUT MAJOR CHANGES';   emoji='🔴'; }\n\nconst mostVulnerable = Array.isArray(hiddenAssumptions) ? (hiddenAssumptions[0] || 'Unknown') : 'Unknown';\n\nreturn [{ json: {\n  ...d,\n  hiddenAssumptions,\n  skepticArguments: skepticArgs,\n  competitors,\n  failureSimulation: failureSim,\n  optimistReport: optimist,\n  riskMatrix: {\n    competition: competitionScore,\n    market: marketScore,\n    execution: executionScore,\n    assumptions: assumptionScore,\n    total: totalRisk,\n    out_of: 40\n  },\n  riskLevel,\n  verdict,\n  emoji,\n  failureProbability: failureProb,\n  mostVulnerableAssumption: mostVulnerable,\n  requiresHumanReview: riskLevel === 'HIGH',\n  reportGeneratedAt: new Date().toISOString()\n}}];"
+      },
+      "id": "n4",
+      "name": "Step 3: Agents 2-6 + Risk Scoring",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [720, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// STEP 4: Build beautiful HTML email report\nconst d = $input.first().json;\nconst colorMap = { LOW: '#22c55e', MEDIUM: '#f59e0b', HIGH: '#ef4444' };\nconst C = colorMap[d.riskLevel] || '#6b7280';\n\nconst li = (arr, fn) => Array.isArray(arr) ? arr.map(fn).join('') : '';\n\nconst skepticRows = li(d.skepticArguments, a =>\n  `<tr>\n    <td style=\"padding:10px;border-bottom:1px solid #1e293b;\">${a.argument || a}</td>\n    <td style=\"padding:10px;border-bottom:1px solid #1e293b;text-align:center;\">\n      <span style=\"background:${ a.severity==='high'?'#ef4444':a.severity==='medium'?'#f59e0b':'#22c55e' };color:#000;padding:3px 8px;border-radius:4px;font-size:12px;font-weight:bold;\">${(a.severity||'').toUpperCase()}</span>\n    </td>\n    <td style=\"padding:10px;border-bottom:1px solid #1e293b;color:#94a3b8;font-size:13px;\">${a.category||''}</td>\n  </tr>`\n);\n\nconst assumRows  = li(d.hiddenAssumptions,  a => `<li style=\"margin:6px 0;\">${a}</li>`);\nconst causeRows  = li(d.failureSimulation?.primary_causes, c => `<li style=\"margin:6px 0;\">${c}</li>`);\nconst compRows   = li(d.competitors, c => `<li style=\"margin:8px 0;\"><a href=\"${c.url}\" style=\"color:#60a5fa;\">${c.title}</a><br/><span style=\"color:#94a3b8;font-size:13px;\">${c.snippet}</span></li>`);\nconst successRows = li(d.optimistReport?.success_factors, f => `<li style=\"margin:6px 0;\">${f}</li>`);\nconst advRows    = li(d.optimistReport?.competitive_advantages, a => `<li style=\"margin:6px 0;\">${a}</li>`);\n\nconst html = `<!DOCTYPE html>\n<html>\n<head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\"><title>Decision Risk Report</title></head>\n<body style=\"font-family:'Segoe UI',Arial,sans-serif;background:#0f172a;color:#e2e8f0;margin:0;padding:0;\">\n<div style=\"max-width:780px;margin:0 auto;padding:32px 24px;\">\n\n  <!-- Header -->\n  <div style=\"border-bottom:3px solid ${C};padding-bottom:16px;margin-bottom:24px;\">\n    <h1 style=\"color:#f8fafc;font-size:28px;margin:0 0 8px;\">⚖️ Decision Risk Report</h1>\n    <p style=\"color:#94a3b8;margin:0;font-size:14px;\">Generated: ${d.reportGeneratedAt}</p>\n  </div>\n\n  <!-- Decision Summary -->\n  <div style=\"background:#1e293b;border-radius:10px;padding:20px;margin-bottom:20px;\">\n    <p style=\"margin:0 0 8px;\"><strong>Decision:</strong> ${d.decision}</p>\n    <p style=\"margin:0;color:#94a3b8;font-size:14px;\">\n      <strong style=\"color:#e2e8f0;\">Type:</strong> ${(d.extracted?.decision_type||'').toUpperCase()} &nbsp;·&nbsp;\n      <strong style=\"color:#e2e8f0;\">Industry:</strong> ${d.extracted?.industry} &nbsp;·&nbsp;\n      <strong style=\"color:#e2e8f0;\">Timeline:</strong> ${d.extracted?.timeline}\n    </p>\n  </div>\n\n  <!-- Verdict Banner -->\n  <div style=\"background:${C};border-radius:10px;padding:20px;text-align:center;margin-bottom:24px;\">\n    <div style=\"font-size:13px;font-weight:bold;color:rgba(0,0,0,0.7);letter-spacing:2px;margin-bottom:4px;\">VERDICT</div>\n    <div style=\"font-size:22px;font-weight:bold;color:#000;\">${d.emoji} ${d.verdict}</div>\n  </div>\n\n  <!-- Risk Matrix -->\n  <h2 style=\"color:${C};font-size:18px;margin:0 0 12px;\">📊 Risk Matrix (Deterministic Score)</h2>\n  <div style=\"display:flex;flex-wrap:wrap;gap:12px;margin-bottom:24px;\">\n    ${[\n      ['Competition', d.riskMatrix?.competition],\n      ['Market Risk', d.riskMatrix?.market],\n      ['Execution', d.riskMatrix?.execution],\n      ['Assumptions', d.riskMatrix?.assumptions]\n    ].map(([label, score]) => `\n      <div style=\"background:#1e293b;border:2px solid ${C};border-radius:8px;padding:14px 18px;text-align:center;min-width:110px;\">\n        <div style=\"font-size:26px;font-weight:bold;color:${C};\">${score}/10</div>\n        <div style=\"font-size:12px;color:#94a3b8;margin-top:4px;\">${label}</div>\n      </div>`).join('')}\n    <div style=\"background:${C};border-radius:8px;padding:14px 18px;text-align:center;min-width:110px;\">\n      <div style=\"font-size:26px;font-weight:bold;color:#000;\">${d.riskMatrix?.total}/40</div>\n      <div style=\"font-size:12px;color:rgba(0,0,0,0.7);margin-top:4px;\">TOTAL RISK</div>\n    </div>\n  </div>\n\n  <!-- Failure Probability -->\n  <h2 style=\"color:${C};font-size:18px;margin:0 0 12px;\">💀 Failure Probability (Premortem)</h2>\n  <div style=\"background:#1e293b;border-radius:10px;padding:20px;margin-bottom:24px;\">\n    <div style=\"font-size:56px;font-weight:bold;color:${C};text-align:center;padding:10px 0;\">${d.failureProbability}%</div>\n    <p style=\"margin:0 0 12px;line-height:1.7;\">${d.failureSimulation?.failure_story || ''}</p>\n    <p style=\"margin:0 0 8px;\"><strong>Primary causes:</strong></p>\n    <ul style=\"padding-left:20px;margin:0 0 12px;\">${causeRows}</ul>\n    <p style=\"margin:0 0 4px;\"><strong>First warning sign:</strong> ${d.failureSimulation?.first_warning_sign || 'N/A'}</p>\n    <p style=\"margin:0;\"><strong>Point of no return:</strong> ${d.failureSimulation?.point_of_no_return || 'N/A'}</p>\n  </div>\n\n  <!-- Most Vulnerable Assumption -->\n  <h2 style=\"color:${C};font-size:18px;margin:0 0 12px;\">🎯 Most Vulnerable Assumption</h2>\n  <div style=\"background:#1e293b;border-left:4px solid ${C};border-radius:0 10px 10px 0;padding:16px 20px;margin-bottom:24px;\">\n    <p style=\"margin:0;font-size:17px;font-weight:bold;color:${C};\">${d.mostVulnerableAssumption}</p>\n  </div>\n\n  <!-- Hidden Assumptions -->\n  <h2 style=\"color:${C};font-size:18px;margin:0 0 12px;\">🔍 Hidden Assumptions (${(d.hiddenAssumptions||[]).length} found)</h2>\n  <div style=\"background:#1e293b;border-radius:10px;padding:20px;margin-bottom:24px;\">\n    <ul style=\"padding-left:20px;margin:0;\">${assumRows}</ul>\n  </div>\n\n  <!-- Prosecution Arguments -->\n  <h2 style=\"color:${C};font-size:18px;margin:0 0 12px;\">⚔️ Prosecution: Arguments Against</h2>\n  <div style=\"background:#1e293b;border-radius:10px;padding:20px;margin-bottom:24px;overflow-x:auto;\">\n    <table style=\"width:100%;border-collapse:collapse;\">\n      <thead>\n        <tr style=\"background:#0f172a;\">\n          <th style=\"padding:10px;text-align:left;color:#94a3b8;font-size:13px;\">Argument</th>\n          <th style=\"padding:10px;text-align:center;color:#94a3b8;font-size:13px;\">Severity</th>\n          <th style=\"padding:10px;text-align:left;color:#94a3b8;font-size:13px;\">Category</th>\n        </tr>\n      </thead>\n      <tbody>${skepticRows}</tbody>\n    </table>\n  </div>\n\n  <!-- Competitor Landscape -->\n  <h2 style=\"color:${C};font-size:18px;margin:0 0 12px;\">🏢 Competitor Landscape</h2>\n  <div style=\"background:#1e293b;border-radius:10px;padding:20px;margin-bottom:24px;\">\n    <ul style=\"padding-left:20px;margin:0;\">${compRows || '<li style=\"color:#94a3b8;\">No competitors found in search</li>'}</ul>\n  </div>\n\n  <!-- Defense -->\n  <h2 style=\"color:#22c55e;font-size:18px;margin:0 0 12px;\">✅ Defense: Why It Could Work</h2>\n  <div style=\"background:#1e293b;border-radius:10px;padding:20px;margin-bottom:24px;\">\n    <p style=\"margin:0 0 8px;\"><strong>Success factors:</strong></p>\n    <ul style=\"padding-left:20px;margin:0 0 14px;\">${successRows}</ul>\n    <p style=\"margin:0 0 8px;\"><strong>Competitive advantages:</strong></p>\n    <ul style=\"padding-left:20px;margin:0 0 14px;\">${advRows}</ul>\n    <p style=\"margin:0 0 6px;\"><strong>Best case:</strong> ${d.optimistReport?.best_case_scenario || 'N/A'}</p>\n    <p style=\"margin:0;\"><strong>Key success condition:</strong> <em style=\"color:#22c55e;\">${d.optimistReport?.key_success_condition || 'N/A'}</em></p>\n  </div>\n\n  <p style=\"color:#475569;font-size:12px;text-align:center;\">Decision Prosecutor v3.0 · Risk Score ${d.riskMatrix?.total}/40 · ${d.riskLevel} RISK</p>\n</div>\n</body></html>`;\n\nreturn [{ json: { ...d, htmlReport: html } }];"
+      },
+      "id": "n5",
+      "name": "Step 4: Build HTML Report",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [960, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// STEP 5: Send email via Gmail API directly (no Gmail node needed)\n// IMPORTANT: This requires a Gmail OAuth access token.\n// Easiest alternative: use EmailJS or just use the Gmail node manually.\n// For now we skip sending and pass data through — add Gmail node after this.\nconst d = $input.first().json;\nreturn [{ json: d }];"
+      },
+      "id": "n6",
+      "name": "Step 5: Prepare Email",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1200, 180]
+    },
+    {
+      "parameters": {
+        "sendTo": "={{ $json.email }}",
+        "subject": "={{ $json.emoji }} Decision Risk Report: ' + $json.riskLevel + ' RISK — ' + $json.verdict }}",
+        "emailType": "html",
+        "message": "={{ $json.htmlReport }}",
+        "options": {}
+      },
+      "id": "n7",
+      "name": "Send Email (Gmail)",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [1440, 180]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": true, "leftValue": "", "typeValidation": "strict" },
+          "conditions": [
+            {
+              "id": "c1",
+              "leftValue": "={{ $json.requiresHumanReview }}",
+              "rightValue": true,
+              "operator": { "type": "boolean", "operation": "true" }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "n8",
+      "name": "Is HIGH Risk?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1200, 420]
+    },
+    {
+      "parameters": {
+        "sendTo": "REPLACE_WITH_REVIEWER_EMAIL",
+        "subject": "=🚨 HIGH RISK Decision Flagged for Review",
+        "emailType": "html",
+        "message": "=<div style=\"font-family:Arial;padding:20px;background:#0f172a;color:#e2e8f0;\">\n<h2 style=\"color:#ef4444;\">🚨 HIGH RISK Decision Flagged</h2>\n<p><strong>Decision:</strong> {{ $json.decision }}</p>\n<p><strong>Risk Score:</strong> {{ $json.riskMatrix.total }}/40</p>\n<p><strong>Failure Probability:</strong> {{ $json.failureProbability }}%</p>\n<p><strong>Most Vulnerable Assumption:</strong> {{ $json.mostVulnerableAssumption }}</p>\n<p><strong>Submitted by:</strong> {{ $json.email }}</p>\n<hr style=\"border-color:#1e293b;\"/>\n<p style=\"color:#94a3b8;\">Full report below:</p>\n</div>\n{{ $json.htmlReport }}",
+        "options": {}
+      },
+      "id": "n9",
+      "name": "Alert Reviewer (HIGH only)",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [1440, 340]
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "documentId": {
+          "value": "REPLACE_WITH_YOUR_SHEET_ID",
+          "__rl": true,
+          "mode": "id"
+        },
+        "sheetName": {
+          "value": "Sheet1",
+          "__rl": true,
+          "mode": "name"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "Timestamp": "={{ $json.reportGeneratedAt }}",
+            "Decision": "={{ $json.decision }}",
+            "Type": "={{ $json.extracted.decision_type }}",
+            "Industry": "={{ $json.extracted.industry }}",
+            "Risk Level": "={{ $json.riskLevel }}",
+            "Total Risk Score": "={{ $json.riskMatrix.total }}",
+            "Failure Probability": "={{ $json.failureProbability }}",
+            "Verdict": "={{ $json.verdict }}",
+            "Most Vulnerable Assumption": "={{ $json.mostVulnerableAssumption }}",
+            "Competitor Count": "={{ $json.competitors.length }}"
+          }
+        },
+        "options": {}
+      },
+      "id": "n10",
+      "name": "Log to Google Sheets",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [1440, 520]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({\n  status: 'success',\n  verdict: $json.verdict,\n  risk_level: $json.riskLevel,\n  risk_score: $json.riskMatrix.total,\n  out_of: 40,\n  failure_probability: $json.failureProbability,\n  most_vulnerable_assumption: $json.mostVulnerableAssumption,\n  competition_score: $json.riskMatrix.competition,\n  market_score: $json.riskMatrix.market,\n  execution_score: $json.riskMatrix.execution,\n  assumption_score: $json.riskMatrix.assumptions,\n  human_review_required: $json.requiresHumanReview,\n  message: 'Full HTML report sent to ' + $json.email\n}) }}",
+        "options": {}
+      },
+      "id": "n11",
+      "name": "Return JSON Response",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [1680, 300]
+    }
+  ],
+  "connections": {
+    "Webhook": {
+      "main": [[{ "node": "Step 1: Validate Input", "type": "main", "index": 0 }]]
+    },
+    "Step 1: Validate Input": {
+      "main": [[{ "node": "Step 2: Agent 1 - Decision Extractor", "type": "main", "index": 0 }]]
+    },
+    "Step 2: Agent 1 - Decision Extractor": {
+      "main": [[{ "node": "Step 3: Agents 2-6 + Risk Scoring", "type": "main", "index": 0 }]]
+    },
+    "Step 3: Agents 2-6 + Risk Scoring": {
+      "main": [[{ "node": "Step 4: Build HTML Report", "type": "main", "index": 0 }]]
+    },
+    "Step 4: Build HTML Report": {
+      "main": [[
+        { "node": "Step 5: Prepare Email", "type": "main", "index": 0 },
+        { "node": "Is HIGH Risk?", "type": "main", "index": 0 }
+      ]]
+    },
+    "Step 5: Prepare Email": {
+      "main": [[{ "node": "Send Email (Gmail)", "type": "main", "index": 0 }]]
+    },
+    "Send Email (Gmail)": {
+      "main": [[{ "node": "Return JSON Response", "type": "main", "index": 0 }]]
+    },
+    "Is HIGH Risk?": {
+      "main": [
+        [{ "node": "Alert Reviewer (HIGH only)", "type": "main", "index": 0 }],
+        [{ "node": "Log to Google Sheets", "type": "main", "index": 0 }]
+      ]
+    },
+    "Alert Reviewer (HIGH only)": {
+      "main": [[{ "node": "Return JSON Response", "type": "main", "index": 0 }]]
+    },
+    "Log to Google Sheets": {
+      "main": [[{ "node": "Return JSON Response", "type": "main", "index": 0 }]]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner"
+  },
+  "tags": []
+}
